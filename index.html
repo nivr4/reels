@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Reel Viewer</title>
+<style>
+  :root {
+    --bg: #f6f6f8; --fg: #16161a; --muted: #6b6b76; --card: #ffffff;
+    --border: #dcdce3; --accent: #d6246e; --accent-fg: #fff; --err-bg: #fde8ec; --err-fg: #a3123f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f0f12; --fg: #ececf1; --muted: #9a9aa6; --card: #1a1a20;
+      --border: #2d2d36; --accent: #ff4f93; --accent-fg: #fff; --err-bg: #3a1520; --err-fg: #ff9fb8;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 452px; margin: 0 auto; padding: max(16px, env(safe-area-inset-top)) 16px 32px; }
+  h1 { font-size: 1.25rem; margin: 4px 0 14px; }
+  .row { display: flex; gap: 8px; }
+  input[type=url] {
+    width: 100%; font-size: 17px; padding: 14px; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--card); color: var(--fg);
+  }
+  input[type=url]:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .buttons { margin-top: 10px; }
+  button {
+    flex: 1; font: inherit; font-weight: 600; font-size: 17px; padding: 14px; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--card); color: var(--fg); cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button:active { transform: scale(.98); }
+  .msg { margin-top: 12px; padding: 10px 12px; border-radius: 10px; font-size: 15px; }
+  .msg.error { background: var(--err-bg); color: var(--err-fg); }
+  .msg.info { color: var(--muted); padding-left: 2px; }
+  .hidden { display: none !important; }
+  #player { margin-top: 16px; }
+  #frame {
+    display: block; width: 100%; border: 0; border-radius: 12px; background: var(--card);
+    /* 9:16 video at the frame's width, plus room for Instagram's header & caption */
+    height: calc(min(100vw - 32px, 420px) * 16 / 9 + 260px);
+  }
+  .fallback { display: block; text-align: center; margin-top: 10px; color: var(--accent); font-size: 15px; }
+  section.history { margin-top: 28px; }
+  .history-head { display: flex; justify-content: space-between; align-items: center; }
+  .history-head h2 { font-size: 1rem; margin: 0; }
+  .history-head button { flex: none; font-size: 14px; padding: 6px 12px; font-weight: 500; }
+  ul { list-style: none; padding: 0; margin: 10px 0 0; }
+  li button {
+    width: 100%; text-align: left; font-weight: 500; font-size: 15px; padding: 12px; margin-bottom: 6px;
+    display: flex; justify-content: space-between; gap: 8px;
+  }
+  li .type { color: var(--muted); font-size: 13px; }
+  .empty { color: var(--muted); font-size: 14px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Reel Viewer</h1>
+  <form id="form" autocomplete="off">
+    <input id="url" type="url" inputmode="url" placeholder="Paste an Instagram reel or post link"
+           aria-label="Instagram link" autocapitalize="off" spellcheck="false">
+    <div class="row buttons">
+      <button type="button" id="paste">Paste</button>
+      <button type="submit" class="primary">Play</button>
+    </div>
+  </form>
+  <div id="msg" class="msg hidden" role="status"></div>
+
+  <div id="player" class="hidden">
+    <iframe id="frame" title="Instagram embed" allowfullscreen scrolling="no"
+            allow="autoplay; encrypted-media; picture-in-picture; clipboard-write"></iframe>
+    <a id="fallback" class="fallback" target="_blank" rel="noopener noreferrer">Open embed in new tab ↗</a>
+  </div>
+
+  <section class="history">
+    <div class="history-head">
+      <h2>Recent</h2>
+      <button type="button" id="clear">Clear</button>
+    </div>
+    <ul id="list"></ul>
+    <p id="empty" class="empty">Nothing yet.</p>
+  </section>
+</main>
+
+<script>
+// PARSER-START
+// Returns { type: 'reel'|'p'|'tv', shortcode } or null.
+function parseInstagramUrl(input) {
+  if (!input) return null;
+  const s = String(input).trim();
+  const m = s.match(
+    /^(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/(?:[A-Za-z0-9_.]+\/)?(reels?|p|tv)\/([A-Za-z0-9_-]+)\/?(?:[?#].*)?$/i
+  );
+  if (!m) return null;
+  const kind = m[1].toLowerCase();
+  return { type: kind === 'reels' ? 'reel' : kind, shortcode: m[2] };
+}
+function embedUrl(p) {
+  return `https://www.instagram.com/${p.type}/${p.shortcode}/embed/`;
+}
+// PARSER-END
+
+const $ = (id) => document.getElementById(id);
+const input = $('url'), msg = $('msg'), player = $('player'), frame = $('frame');
+const HKEY = 'reelviewer.history', MAX = 5;
+
+function show(text, kind) {
+  msg.textContent = text;
+  msg.className = 'msg ' + kind;
+}
+function hideMsg() { msg.className = 'msg hidden'; }
+
+function loadHistory() {
+  try { return JSON.parse(localStorage.getItem(HKEY)) || []; } catch { return []; }
+}
+function saveHistory(list) {
+  try { localStorage.setItem(HKEY, JSON.stringify(list)); } catch {}
+}
+function addHistory(p) {
+  const list = loadHistory().filter((h) => h.shortcode !== p.shortcode);
+  list.unshift({ type: p.type, shortcode: p.shortcode });
+  saveHistory(list.slice(0, MAX));
+  renderHistory();
+}
+function renderHistory() {
+  const list = loadHistory();
+  const ul = $('list');
+  ul.innerHTML = '';
+  for (const h of list) {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    const code = document.createElement('span');
+    code.textContent = h.shortcode;
+    const type = document.createElement('span');
+    type.className = 'type';
+    type.textContent = h.type === 'p' ? 'post' : h.type;
+    b.append(code, type);
+    b.onclick = () => {
+      input.value = `https://www.instagram.com/${h.type}/${h.shortcode}/`;
+      play();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+    li.append(b);
+    ul.append(li);
+  }
+  $('empty').classList.toggle('hidden', list.length > 0);
+  $('clear').classList.toggle('hidden', list.length === 0);
+}
+
+function play() {
+  const raw = input.value.trim();
+  if (!raw) { show('Paste an Instagram link first.', 'error'); return; }
+  const p = parseInstagramUrl(raw);
+  if (!p) {
+    player.classList.add('hidden');
+    frame.removeAttribute('src');
+    show("That doesn't look like an Instagram reel, post or IGTV link.", 'error');
+    return;
+  }
+  hideMsg();
+  const src = embedUrl(p);
+  frame.src = src;
+  $('fallback').href = src;
+  player.classList.remove('hidden');
+  addHistory(p);
+  input.blur();
+  // Keep the address bar shareable: index.html?url=...
+  try {
+    const u = new URL(location.href);
+    u.searchParams.set('url', `https://www.instagram.com/${p.type}/${p.shortcode}/`);
+    history.replaceState(null, '', u);
+  } catch {}
+}
+
+$('form').addEventListener('submit', (e) => { e.preventDefault(); play(); });
+
+// Auto-play when a link is pasted into the field.
+input.addEventListener('paste', () => setTimeout(play, 0));
+
+$('paste').addEventListener('click', async () => {
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error('unsupported');
+    const text = await navigator.clipboard.readText();
+    if (!text.trim()) { show('Clipboard is empty.', 'error'); return; }
+    input.value = text.trim();
+    play();
+  } catch {
+    input.focus();
+    input.select();
+    show('Clipboard access was blocked. Long-press the field and choose Paste.', 'info');
+  }
+});
+
+$('clear').addEventListener('click', () => { saveHistory([]); renderHistory(); });
+
+renderHistory();
+const initial = new URLSearchParams(location.search).get('url');
+if (initial) { input.value = initial; play(); }
+</script>
+</body>
+</html>
